@@ -850,14 +850,15 @@ class RAVE(pl.LightningModule):
         if not len(out): return
 
         audio, z = out
-        audio = list(map(lambda x: x.detach().cpu(), audio))
+        # float(): under bf16-mixed outputs are bfloat16, which numpy (PCA, audio logging) cannot read
+        audio = list(map(lambda x: x.detach().cpu().float(), audio))
 
         if self.trainer.state.stage == RunningStage.SANITY_CHECKING:
             return
 
         remaining = MAX_LATENT_FOR_VALIDATION - len(self.latent_val_buffer)
         if z is not None and remaining > 0:
-            self.latent_val_buffer.extend(z[:remaining].detach().cpu())
+            self.latent_val_buffer.extend(z[:remaining].detach().cpu().float())
         
         remaining_audio = MAX_AUDIO_FOR_LOGGING - len(self.audio_val_buffer)
         if remaining_audio > 0:
