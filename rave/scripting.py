@@ -307,6 +307,10 @@ class ScriptedRAVE(nn_tilde.Module):
 
         receptive_field = getattr(pretrained, "receptive_field", None)
         self.register_attribute("receptive_field", (int(receptive_field[0]), int(receptive_field[1])))
+        # read-only: delay (in samples at self.sr) of decode(encode(x)) relative to x, added by
+        # cached convolutions in streaming mode (0 otherwise). Set by export(), see
+        # measure_streaming_delay. Hosts (nn~, RAVE VST) can compensate it.
+        self.register_attribute("streaming_delay", 0)
         self.projection_idx = nn.Parameter(torch.tensor(0.), requires_grad=False)
         self.register_buffer("latent_pca", latent_pca)
         self.register_buffer("latent_mean", latent_mean)
@@ -605,6 +609,14 @@ class ScriptedRAVE(nn_tilde.Module):
 
     @torch.jit.export 
     def set_receptive_field(self, dimred: str) -> int:
+        return -1
+
+    @torch.jit.export
+    def get_streaming_delay(self) -> int:
+        return self.streaming_delay[0]
+
+    @torch.jit.export
+    def set_streaming_delay(self, delay: int) -> int:
         return -1
 
     @torch.jit.export
@@ -1024,6 +1036,41 @@ def _clear_streaming_caches(module, stft: bool = True):
             m.spec_buffer = m.spec_buffer[:0].clone()
 
 
+def measure_streaming_delay(streaming_model, reference_model, n_channels: int, sr: int,
+                            duration: float = 6., seed: int = 0) -> Tuple[int, float]:
+    """Delay, in samples, of a streaming model's output relative to its non-streaming twin.
+
+    Cached convolutions make the centered convolutions of a model causal by delaying
+    them: in streaming mode, decode(encode(x)) is the non-streaming output delayed by a
+    fixed number of samples (accumulated over the layers, at their own rates). With the
+    same weights and the same seed, both models give the same output up to that shift,
+    found here by cross-correlation (whatever the architecture, including pqmf, stft and
+    resampling).
+
+    Returns:
+        (delay, similarity): similarity is the normalized correlation of the two outputs once
+        aligned (close to 1 when the measurement is reliable).
+    """
+    n = 2 ** int(math.ceil(math.log2(duration * sr)))
+    x = 0.1 * torch.randn(1, n_channels, n, generator=torch.Generator().manual_seed(seed))
+
+    def run(model):
+        torch.manual_seed(seed)
+        return model.decode(model.encode(x))[0, 0].double()
+
+    _clear_streaming_caches(streaming_model)
+    y_s, y_r = run(streaming_model), run(reference_model)
+    _clear_streaming_caches(streaming_model)
+    m = min(y_s.shape[-1], y_r.shape[-1])
+    y_s, y_r = y_s[:m], y_r[:m]
+    # c[lag] = sum_t y_r[t] y_s[t + lag], lags in [0, m/2): the streaming output is late
+    c = torch.fft.irfft(torch.fft.rfft(y_s, 2 * m) * torch.fft.rfft(y_r, 2 * m).conj(), 2 * m)[:m // 2]
+    delay = int(torch.argmax(c))
+    a, b = y_r[:m - delay], y_s[delay:]
+    similarity = float((a * b).sum() / (a.norm() * b.norm() + 1e-12))
+    return delay, similarity
+
+
 DB_PARTITIONS = ("all", "train", "val")
 
 
@@ -1291,6 +1338,34 @@ def export(run, out_path=None, name=None, streaming=False, fidelity=.95, latent_
         scripted_rave.init_cache(x)
         z = scripted_rave.encode(x)
         scripted_rave.decode(z)
+
+        if streaming:
+            # non-streaming twin with the very same weights, to measure the streaming delay
+            # (built from the run config parsed above: it is locked while scripting)
+            cc.use_cached_conv(False)
+            try:
+                reference = RAVE()
+                reference.eval()
+                for m in reference.modules():
+                    if hasattr(m, "weight_g"):
+                        nn.utils.remove_weight_norm(m)
+                # same weights, dataset projections included (cache buffers are ignored)
+                reference.load_state_dict(pretrained.state_dict(), strict=False)
+                reference_scripted = script_class(pretrained=reference, channels=pretrained.n_channels,
+                                                  fidelity=fidelity, target_sr=sr, prior=None,
+                                                  latent_size=latent_size, extra_projections=extra_projections,
+                                                  **class_kwargs)
+            finally:
+                cc.use_cached_conv(streaming)
+            delay, similarity = measure_streaming_delay(scripted_rave, reference_scripted,
+                                                        pretrained.n_channels, scripted_rave.sr)
+            if similarity < .9:
+                _log.warning(f"streaming delay measured with a low similarity ({similarity:.3f}): "
+                             f"{delay} samples may be inaccurate")
+            _log.info(f"streaming delay: {delay} samples ({1000 * delay / scripted_rave.sr:.1f} ms), "
+                      f"similarity {similarity:.4f}")
+            scripted_rave.streaming_delay = (delay,)
+            del reference, reference_scripted
 
         # output path
         if streaming:
