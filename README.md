@@ -35,7 +35,9 @@ git checkout v1
 RAVE requires **Python ≥ 3.11**. It is strongly advised to install `torch` and `torchaudio` before `acids-rave`, so you can choose the build matching your hardware (CUDA, ROCm, CPU, Apple Silicon) on the [PyTorch website](https://pytorch.org/get-started/locally/).
 
 ```bash
-pip install "torch>=2.5.1,<2.15" "torchaudio>=2.5.1,<2.15" torchcodec  # pick the right build for your platform on pytorch.org
+pip install "torch>=2.6" "torchaudio>=2.6" torchcodec  # pick the right build for your platform on pytorch.org
+# on macOS < 26, use torch < 2.15: newer versions did not work there
+# pip install "torch>=2.6,<2.15" "torchaudio>=2.6" torchcodec
 pip install acids-rave
 ```
 
