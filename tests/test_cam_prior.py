@@ -163,24 +163,25 @@ def test_listen_is_causal(parsed_config):
     assert not torch.allclose(a[..., 4:], b[..., 4:], atol=1e-5)
 
 
-def _untrained_run(path: Path) -> Path:
-    """small untrained v2 run (config.gin + last.ckpt)."""
+def _untrained_run(path: Path, configs=("v2.gin",)) -> Path:
+    """small untrained run (config.gin + last.ckpt)."""
     path.mkdir(parents=True, exist_ok=True)
     cc.use_cached_conv(False)
     with rave.core.GinEnv():
-        gin.parse_config_files_and_bindings([str(rave.BASE_PATH / "configs" / "v2.gin")], ["CAPACITY = 16"])
+        gin.parse_config_files_and_bindings([str(rave.BASE_PATH / "configs" / c) for c in configs], ["CAPACITY = 16"])
         model = rave.RAVE()
         (path / "config.gin").write_text(gin.config_str())
     torch.save({"state_dict": model.state_dict(), "callbacks": {}}, path / "last.ckpt")
     return path
 
 
-def test_export_with_cam_prior(tmp_path):
+@pytest.mark.parametrize("configs", [("v2.gin", ), ("v2.gin", "wasserstein.gin")], ids=["variational", "wasserstein"])
+def test_export_with_cam_prior(tmp_path, configs):
     """rave export --prior <CAM run>: prior / prior_full / prior_listen methods, with the same latent
     space as encode_full / decode_full."""
     from rave.scripting import export
     gin.clear_config()  # (the config of the other tests is locked)
-    run = _untrained_run(tmp_path / "run")
+    run = _untrained_run(tmp_path / "run", configs)
 
     # a CAM prior "run": checkpoint + config (as written by `rave train_prior`)
     probe = torch.jit.load(export(run, out_path=tmp_path / "probe", name="probe"))
@@ -203,10 +204,66 @@ def test_export_with_cam_prior(tmp_path):
     model = torch.jit.load(ts_path).eval()
     with torch.no_grad():
         control = torch.zeros(1, 1, 5)
-        assert model.prior(control).shape == (1, 8, 5)  # projected, like encode
+        # projected, like encode (variational: PCA cropped to latent_size; wasserstein: no PCA, full latent space)
+        assert model.prior(control).shape == model.encode(torch.zeros(1, 1, 5 * ratio)).shape
+        assert model.decode(model.prior(control)).shape[-1] == 5 * ratio
         assert model.prior_full(control).shape == (1, full_size, 5)
         assert model.decode_full(model.prior_full(control)).shape[-1] == 5 * ratio
         z = model.encode_full(torch.randn(1, 1, 5 * ratio) * .1)
         model.set_prior_listen_weight(1.)
-        assert model.prior_listen(z).shape == (1, full_size, 5)
+        assert model.prior_listen_full(z).shape == (1, full_size, 5)
+        projected = model.encode(torch.randn(1, 1, 5 * ratio) * .1)
+        assert model.prior_listen(projected).shape == projected.shape
+        assert model.prior_listen_params.tolist() == [model.latent_size, ratio, model.latent_size, ratio]
+        assert model.prior_listen_full_params.tolist() == [full_size, ratio, full_size, ratio]
+        assert model.prior_listen_audio_params.tolist() == [1, 1, model.latent_size, ratio]
         assert model.set_prior_steps(3) == 0 and model.get_prior_steps() == 3
+
+        # Projected guidance is the full-space path with missing coordinates set
+        # to zero, followed by the selected output projection.
+        model.reset_prior()
+        torch.manual_seed(12)
+        actual = model.prior_listen(projected)
+        model.reset_prior()
+        torch.manual_seed(12)
+        full = model.projections.inverse(projected, int(model.projection_idx.item()), None, 0.)
+        expected = model.projections(model.prior_listen_full(full), int(model.projection_idx.item()), model.latent_size)
+        torch.testing.assert_close(actual, expected)
+
+        # Audio guidance returns the same projected latents as explicit full
+        # encoding/listening/projection, preserving encoder and prior caches.
+        fused = torch.jit.load(ts_path).eval()
+        split = torch.jit.load(ts_path).eval()
+        fused.set_prior_listen_weight(1.)
+        split.set_prior_listen_weight(1.)
+        for i, frames in enumerate((1, 3, 2)):
+            audio = torch.randn(1, 1, frames * ratio) * .1
+            torch.manual_seed(20 + i)
+            result = fused.prior_listen_audio(audio)
+            torch.manual_seed(20 + i)
+            full = split.prior_listen_full(split.encode_full(audio))
+            explicit = split.projections(full, int(split.projection_idx.item()), split.latent_size)
+            assert result.shape == (1, model.latent_size, frames) and torch.isfinite(result).all()
+            torch.testing.assert_close(result, explicit)
+            assert fused.decode(result).shape == audio.shape
+
+
+def test_export_refuses_prior_of_another_model(tmp_path):
+    """a prior trained on another latent size is not embedded (the model is exported without it)."""
+    from rave.scripting import export
+    gin.clear_config()
+    run = _untrained_run(tmp_path / "run")
+    with rave.core.GinEnv():
+        gin.parse_config_files_and_bindings(
+            [str(rave.BASE_PATH / "configs" / "prior" / "cam.gin")],
+            ["CAMTransformer.embed_dim = 32", "CAMTransformer.n_heads = 2", "CAMTransformer.n_layers = 2",
+             "FlowHead.model_channels = 32", "FlowHead.n_blocks = 2"])
+        prior_dir = tmp_path / "prior"
+        prior_dir.mkdir()
+        (prior_dir / "config.gin").write_text(gin.config_str())
+        core = CAMCore(LATENT, 16)  # 8 dimensions: not the ones of the model
+    state = {f"core.{k}": v for k, v in core.state_dict().items()}
+    state["ratio"] = torch.tensor(2048)
+    torch.save({"state_dict": state}, prior_dir / "last.ckpt")
+    model = torch.jit.load(export(run, out_path=tmp_path / "out", name="m", prior=str(prior_dir))).eval()
+    assert model.prior(torch.zeros(1, 1, 3)).numel() == 1  # no prior: placeholder output

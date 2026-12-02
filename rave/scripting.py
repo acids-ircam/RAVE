@@ -432,6 +432,13 @@ class ScriptedRAVE(nn_tilde.Module):
             )
             self.register_method(
                 "prior_listen",
+                in_channels=self.latent_size,
+                in_ratio=prior.ratio,
+                out_channels=self.latent_size,
+                out_ratio=prior.ratio,
+            )
+            self.register_method(
+                "prior_listen_full",
                 in_channels=self.full_latent_size,
                 in_ratio=prior.ratio,
                 out_channels=self.full_latent_size,
@@ -672,8 +679,20 @@ class ScriptedRAVE(nn_tilde.Module):
 
     @torch.jit.export
     def prior_listen(self, z: torch.Tensor):
-        """CAM prior guided by a stream of full latents (encode_full), in the velocity space, with
-        strength prior_listen_weight. Full latent space."""
+        """Guide CAM from exported latents (encode), returning latents for decode.
+
+        Unexposed projection coordinates are filled with zero for the guide.
+        """
+        if self._has_full_prior:
+            full = self.projections.inverse(z, int(self.projection_idx.item()), None, 0.)
+            generated = self.prior_listen_full(full)
+            return self.projections(generated, int(self.projection_idx.item()), self.latent_size)[:, :self.latent_size]
+        else:
+            return torch.tensor(0)
+
+    @torch.jit.export
+    def prior_listen_full(self, z: torch.Tensor):
+        """Guide CAM from encode_full latents, returning latents for decode_full."""
         if self._has_full_prior:
             return self.full_prior_module.generate_listen(
                 z, self.prior_steps[0], 1., self.prior_listen_weight[0])
@@ -739,6 +758,26 @@ class ContinuousScriptedRAVE(ScriptedRAVE):
             ],
             output_labels=['(signal) Channel %d'%d for d in range(1, self.target_channels+1)]
         )
+        if self._has_full_prior:
+            self.register_method(
+                "prior_listen_audio",
+                in_channels=self.n_channels,
+                in_ratio=1,
+                out_channels=self.latent_size,
+                out_ratio=self.ratio_encode,
+                input_labels=['(signal) Channel %d'%d for d in range(1, self.n_channels+1)],
+                output_labels=[f'(signal) Latent dimension {i + 1}' for i in range(self.latent_size)],
+            )
+
+    @torch.jit.export
+    def prior_listen_audio(self, x: torch.Tensor):
+        """Guide CAM from audio and return exported latents, as prior does."""
+        if self._has_full_prior:
+            generated = self.prior_listen_full(self.encode_full(x))
+            return self.projections(generated, int(self.projection_idx.item()), self.latent_size)[:, :self.latent_size]
+        else:
+            return torch.tensor(0)
+
     @torch.jit.export
     def encode_full(self, x):
         if self.stereo_mode:
@@ -1079,7 +1118,12 @@ def _load_prior(prior_path, pretrained, latent_size, fidelity):
         prior_class = get_prior_class_from_config()
         if prior_class == 'CAMPrior':
             try:
-                streamer, _ = streamer_from_checkpoint(prior_ckpt)
+                streamer, prior_latent_size = streamer_from_checkpoint(prior_ckpt)
+                if prior_latent_size != pretrained.latent_size:
+                    _log.error(f"could not use the CAM prior {prior_ckpt}: it was trained on {prior_latent_size} "
+                               f"latent dimensions, but the model has {pretrained.latent_size}. Was it trained "
+                               "on another RAVE model?")
+                    return None
                 return streamer
             except Exception as e:
                 _log.error(f"could not load the CAM prior from {prior_ckpt}: {e}")

@@ -205,7 +205,7 @@ def get_scripted_metadata(ts: torch.jit.ScriptModule) -> dict:
         "ratio_encode": _ts_attr(ts, "ratio_encode"),
         "receptive_field": _ts_attr(ts, "receptive_field"),
         "projections": list(projections) if projections is not None else None,
-        "has_prior": bool(_ts_attr(ts, "_has_prior", False)),
+        "has_prior": bool(_ts_attr(ts, "_has_prior", False)) or bool(_ts_attr(ts, "_has_full_prior", False)),
         "has_embedded_config": bool(_ts_attr(ts, "gin_config_str")),
     })
 

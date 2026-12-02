@@ -27,15 +27,16 @@ FLAGS = flags.FLAGS
 
 flags.DEFINE_string('name', None, help='Name of the run')
 flags.DEFINE_string('model', default=None, required=True, help="pretrained RAVE: run folder, checkpoint, or exported .ts (.ts: CAM prior only)")
-flags.DEFINE_multi_string('config', default="prior/prior_v1.gin", help="config path")
+flags.DEFINE_multi_string('config', default="prior/cam.gin",
+                          help="prior config: prior/cam (default, CAM prior, full latent space) or prior/prior_v1 (legacy quantized WaveNet)")
 flags.DEFINE_string('db_path', default=None, required=True, help="Preprocessed dataset path")
 flags.DEFINE_string('out_path', default="runs/", help="out directory path")
 flags.DEFINE_multi_string('device', default="auto", help="training device (default: auto. Can be cuda, cuda:0, ..., mps, etc.)")
 flags.DEFINE_integer('batch', 8, help="batch size")
 flags.DEFINE_integer('n_signal', 0, help="chunk size in audio samples (default: given by prior config)")
 flags.DEFINE_string('resume', default=None, help="path of checkpoint to resume")
-flags.DEFINE_float('fidelity', default=0.99, help="prior target fidelity (exclusive with fidelity)")
-flags.DEFINE_integer('latent_size', default=None, help="enforces learned latent size (exclusive with fidelity)")
+flags.DEFINE_float('fidelity', default=0.99, help="legacy prior only (prior/prior_v1): target fidelity (exclusive with latent_size)")
+flags.DEFINE_integer('latent_size', default=None, help="legacy prior only (prior/prior_v1): enforces learned latent size (exclusive with fidelity)")
 flags.DEFINE_integer('workers',
                      default=None,
                      help='Number of workers to spawn for dataset loading')
