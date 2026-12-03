@@ -4,6 +4,7 @@ import copy
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+import gin
 import pytest
 import torch
 from torch import nn
@@ -21,7 +22,7 @@ def load_nodes(path, scope, names=None):
         if isinstance(n, (ast.ClassDef, ast.FunctionDef)):
             n.decorator_list = []
     exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(path), 'exec'), scope)
-scope = dict(torch=torch, nn=nn, F=F, np=np, Spectrogram=Spectrogram, rearrange=rearrange)
+scope = dict(gin=gin, torch=torch, nn=nn, F=F, np=np, Spectrogram=Spectrogram, rearrange=rearrange)
 load_nodes(Path('rave/stft.py'), scope)
 load_nodes(Path('rave/spectro_discriminator.py'), scope)
 load_nodes(Path('rave/core.py'), scope, {'mean_difference', 'hinge_gan'})
@@ -61,7 +62,7 @@ class Harness(nn.Module):
         super().__init__()
         self.encoder = Encoder()
         self.decoder = Decoder(nn.Conv1d(1, 4, 3, padding=1), nn.Tanh(), nn.Conv1d(4, 1, 3, padding=1))
-        self.discriminator = scope['SpectroDiscriminator'](capacity=2, channels=[1, 2, 4, 4, 4, 8], n_ffts=[128, 256, 512, 1024, 2048, 4096], hop_lengths=[64, 128, 256, 512, 1024, 2048])
+        self.discriminator = scope['SpectroDiscriminator'](capacity=2, channels=[1, 2, 4, 4, 4, 8], n_ffts=[128, 256, 512, 1024, 2048, 4096], hop_lengths=[64, 128, 256, 512, 1024, 2048], norm='instance')
         self.double() if dtype == torch.float64 else self.float()
         self.opts = [torch.optim.AdamW(list(self.encoder.parameters()) + list(self.decoder.parameters()), lr=0.0001, betas=(0.9, 0.999)), torch.optim.AdamW(self.discriminator.parameters(), lr=0.0001, betas=(0.8, 0.9))]
         self.warmed_up = True

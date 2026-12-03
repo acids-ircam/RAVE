@@ -35,6 +35,24 @@ def feature_matching_function(x, y, normalize_losses):
 # ─── Building blocks ──────────────────────────────────────────────────────────
 
 
+NORMS = ("instance", "group")
+
+
+def make_norm(norm: str, channels: int) -> nn.Module:
+    """normalisation layer of the discriminator.
+
+    instance: InstanceNorm2d, one mean / variance per channel and example.
+    group: GroupNorm(1, C) with a per-channel affine, one mean / variance per example over C x F x T
+        (SpectroStream's layer norm): it keeps the relative statistics between the channels of a clip
+        (spectral balance), which InstanceNorm2d removes."""
+    if norm == "instance":
+        return nn.InstanceNorm2d(channels)
+    if norm == "group":
+        return nn.GroupNorm(1, channels, affine=True)
+    raise ValueError(f"the discriminator norm must be one of {NORMS}, got {norm!r} "
+                     "(gin: spectro_discriminator.SpectroDiscriminator.norm = 'group' | 'instance')")
+
+
 class DiscEncoderBlock2D(nn.Module):
     """2D encoder block for the spectral discriminator (non-causal, no caching)."""
 
@@ -44,11 +62,12 @@ class DiscEncoderBlock2D(nn.Module):
                  kernel_size=3,
                  ratio=2,
                  freq_ratio=2,
-                 kernel_multiplier=2):
+                 kernel_multiplier=2,
+                 norm="instance"):
         super().__init__()
         self.act = nn.LeakyReLU(negative_slope=0.2)
-        self.ln1 = nn.InstanceNorm2d(in_c)
-        self.ln2 = nn.InstanceNorm2d(out_c)
+        self.ln1 = make_norm(norm, in_c)
+        self.ln2 = make_norm(norm, out_c)
 
         self.conv = nn.Conv2d(in_c,
                               in_c,
@@ -91,7 +110,8 @@ class DiscriminatorSTFT(nn.Module):
                  time_ratios=None,
                  freq_ratios=None,
                  kernel_size=3,
-                 audio_channels=1):
+                 audio_channels=1,
+                 norm="instance"):
         super().__init__()
         if channels is None:
             channels = [32, 32, 64, 64, 128, 128]
@@ -115,7 +135,7 @@ class DiscriminatorSTFT(nn.Module):
                                  channels[0],
                                  kernel_size=7,
                                  padding="same")
-        self.pre_ln = nn.InstanceNorm2d(channels[0])
+        self.pre_ln = make_norm(norm, channels[0])
 
         n = len(time_ratios)
         self.down_layers = nn.ModuleList()
@@ -127,6 +147,7 @@ class DiscriminatorSTFT(nn.Module):
                     kernel_size=kernel_size,
                     ratio=time_ratios[i],
                     freq_ratio=freq_ratios[i],
+                    norm=norm,
                 ))
 
         if audio_channels == 2:
@@ -134,7 +155,8 @@ class DiscriminatorSTFT(nn.Module):
                                                    out_c=channels[-1],
                                                    kernel_size=kernel_size,
                                                    ratio=1,
-                                                   freq_ratio=1)
+                                                   freq_ratio=1,
+                                                   norm=norm)
 
         freq_comp = int(np.prod(freq_ratios))
         freq_stride = max(1, n_fft // freq_comp)
@@ -222,7 +244,11 @@ class SpectroDiscriminator(nn.Module):
                  channels=None,
                  weights=None,
                  normalize_losses=True,
-                 n_channels=1):
+                 n_channels=1,
+                 norm=gin.REQUIRED):
+        """norm: normalisation layers of the discriminator, 'instance' (InstanceNorm2d) or 'group'
+        (GroupNorm(1, C), see make_norm). Required, with no default: v4.gin sets it to 'group'
+        (spectro_discriminator.SpectroDiscriminator.norm), a config without it fails."""
         super().__init__()
         if n_ffts is None:
             n_ffts = [2048, 1024, 512, 256, 128]
@@ -238,7 +264,8 @@ class SpectroDiscriminator(nn.Module):
             n_ffts=n_ffts,
             hop_lengths=hop_lengths,
             channels=scaled_channels,
-            audio_channels=n_channels)
+            audio_channels=n_channels,
+            norm=norm)
         self.weights = weights
         self.normalize_losses = normalize_losses
 
