@@ -179,9 +179,11 @@ class DumbPrior(nn.Module):
 
 class DumbFullPrior(nn.Module):
     """placeholder of the CAM prior (all branches are compiled by TorchScript)."""
-    def generate(self, temp: torch.Tensor, steps: int) -> torch.Tensor:
+    def generate(self, temp: torch.Tensor, steps: int, coherence: float = 1.,
+                 renoise: float = 0.) -> torch.Tensor:
         return temp
-    def generate_listen(self, z: torch.Tensor, steps: int, temperature: float, weight: float) -> torch.Tensor:
+    def generate_listen(self, z: torch.Tensor, steps: int, temperature: float, weight: float,
+                        coherence: float = 1., renoise: float = 0.) -> torch.Tensor:
         return z
     def reset(self):
         pass
@@ -406,6 +408,8 @@ class ScriptedRAVE(nn_tilde.Module):
         self.full_prior_module = DumbFullPrior()
         self.prior_steps = (10, )
         self.prior_listen_weight = (0., )
+        self.prior_coherence = (1., )
+        self.prior_renoise = (0., )
 
         if isinstance(prior, CAMStreamer):
             # CAM prior: generates full latents, projected for the `prior` method
@@ -416,6 +420,8 @@ class ScriptedRAVE(nn_tilde.Module):
             self.full_prior_module = prior
             self.register_attribute("prior_steps", 10)
             self.register_attribute("prior_listen_weight", 0.)
+            self.register_attribute("prior_coherence", 1.)
+            self.register_attribute("prior_renoise", 0.)
             self.register_method(
                 "prior",
                 in_channels=1,
@@ -664,7 +670,8 @@ class ScriptedRAVE(nn_tilde.Module):
         if self._has_prior:
             return self.prior_module.forward(temp)
         elif self._has_full_prior:
-            z = self.full_prior_module.generate(temp, self.prior_steps[0])
+            z = self.full_prior_module.generate(
+                temp, self.prior_steps[0], self.prior_coherence[0], self.prior_renoise[0])
             return self.projections(z, int(self.projection_idx.item()), self.latent_size)[:, :self.latent_size]
         else:
             return torch.tensor(0)
@@ -673,7 +680,8 @@ class ScriptedRAVE(nn_tilde.Module):
     def prior_full(self, temp: torch.Tensor):
         """CAM prior, full latent space (to decode with decode_full)."""
         if self._has_full_prior:
-            return self.full_prior_module.generate(temp, self.prior_steps[0])
+            return self.full_prior_module.generate(
+                temp, self.prior_steps[0], self.prior_coherence[0], self.prior_renoise[0])
         else:
             return torch.tensor(0)
 
@@ -695,7 +703,8 @@ class ScriptedRAVE(nn_tilde.Module):
         """Guide CAM from encode_full latents, returning latents for decode_full."""
         if self._has_full_prior:
             return self.full_prior_module.generate_listen(
-                z, self.prior_steps[0], 1., self.prior_listen_weight[0])
+                z, self.prior_steps[0], 1., self.prior_listen_weight[0],
+                self.prior_coherence[0], self.prior_renoise[0])
         else:
             return torch.tensor(0)
 
@@ -717,6 +726,30 @@ class ScriptedRAVE(nn_tilde.Module):
     @torch.jit.export
     def set_prior_listen_weight(self, weight: float) -> int:
         self.prior_listen_weight = (weight, )
+        return 0
+
+    @torch.jit.export
+    def get_prior_coherence(self) -> float:
+        return self.prior_coherence[0]
+
+    @torch.jit.export
+    def set_prior_coherence(self, coherence: float) -> int:
+        """CFG of the history against the start token: 0 ignores the past, 1 is the plain prior, > 1 insists."""
+        if coherence < 0:
+            return -1
+        self.prior_coherence = (coherence, )
+        return 0
+
+    @torch.jit.export
+    def get_prior_renoise(self) -> float:
+        return self.prior_renoise[0]
+
+    @torch.jit.export
+    def set_prior_renoise(self, renoise: float) -> int:
+        """noise (0..1) mixed into each generated frame before it enters the history."""
+        if renoise < 0 or renoise > 1:
+            return -1
+        self.prior_renoise = (renoise, )
         return 0
 
     @torch.jit.export

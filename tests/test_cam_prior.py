@@ -163,6 +163,41 @@ def test_listen_is_causal(parsed_config):
     assert not torch.allclose(a[..., 4:], b[..., 4:], atol=1e-5)
 
 
+def test_coherence_and_renoise(parsed_config):
+    """coherence 1 / renoise 0 are the plain prior; other values change the generation; renoise leaves the
+    emitted frames unchanged for the first frame (only the history is noised)."""
+    streamer = CAMStreamer(make_core(parsed_config), ratio=2048)
+    temp = torch.zeros(1, 1, 6)
+    torch.manual_seed(4)
+    base = streamer.generate(temp, 4)
+    streamer.reset()
+    torch.manual_seed(4)
+    explicit = streamer.generate(temp, 4, 1., 0.)
+    assert torch.allclose(base, explicit, atol=1e-6)
+    for kwargs in ({"coherence": 0.}, {"coherence": 2.}, {"renoise": 0.5}):
+        streamer.reset()
+        torch.manual_seed(4)
+        other = streamer.generate(temp, 4, **{"coherence": 1., "renoise": 0., **kwargs})
+        assert other.shape == base.shape and torch.isfinite(other).all()
+        assert not torch.allclose(base, other, atol=1e-4), kwargs
+    streamer.reset()
+    torch.manual_seed(4)
+    noised = streamer.generate(temp, 4, 1., 0.5)
+    assert torch.allclose(base[..., 0], noised[..., 0], atol=1e-6)
+
+
+def test_coherence_zero_ignores_history(parsed_config):
+    """with coherence 0 the flow only depends on the start token: the history does not matter."""
+    core = make_core(parsed_config)
+    context_a = torch.randn(3, core.context_dim)
+    context_b = torch.randn(3, core.context_dim)
+    torch.manual_seed(5)
+    a = core.sample_frame(context_a, 4, 1., None, 0., 0.)
+    torch.manual_seed(5)
+    b = core.sample_frame(context_b, 4, 1., None, 0., 0.)
+    assert torch.allclose(a, b, atol=1e-5)
+
+
 def _untrained_run(path: Path, configs=("v2.gin",)) -> Path:
     """small untrained run (config.gin + last.ckpt)."""
     path.mkdir(parents=True, exist_ok=True)
@@ -211,6 +246,11 @@ def test_export_with_cam_prior(tmp_path, configs):
         assert model.decode_full(model.prior_full(control)).shape[-1] == 5 * ratio
         z = model.encode_full(torch.randn(1, 1, 5 * ratio) * .1)
         model.set_prior_listen_weight(1.)
+        assert model.set_prior_coherence(1.5) == 0 and model.get_prior_coherence() == 1.5
+        assert model.set_prior_renoise(0.2) == 0 and model.set_prior_renoise(1.5) == -1
+        assert model.prior_full(torch.zeros(1, 1, 5)).shape[-1] == 5
+        model.set_prior_coherence(1.)
+        model.set_prior_renoise(0.)
         assert model.prior_listen_full(z).shape == (1, full_size, 5)
         projected = model.encode(torch.randn(1, 1, 5 * ratio) * .1)
         assert model.prior_listen(projected).shape == projected.shape

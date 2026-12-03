@@ -129,8 +129,20 @@ model. The prior is exported with the EMA weights. The exported model has five e
 | `prior_listen_full` | full latents (`encode_full`) | guided full latents: feed `decode_full` |
 | `prior_listen_audio` | audio stream | guided projected latents, like `prior`: feed `decode` |
 
-and two attributes: `prior_steps` (flow steps per frame, default 10: fewer is faster, more is more precise)
-and `prior_listen_weight` (see below).
+and four attributes:
+
+- `prior_steps` (flow steps per frame, default 10: fewer is faster, more is more precise);
+- `prior_listen_weight` (see below);
+- `prior_coherence` (default 1): classifier-free guidance of the history against the learned
+  start-of-sequence token (the "no history" context, which the model sees in 10% of its training):
+  `v = v_sos + c * (v_history - v_sos)`. `0` ignores the past (every frame is drawn independently: texture, no
+  continuity), `1` is the plain prior, `> 1` insists on the past (more continuity, then stiffness). It costs a
+  second flow-head pass per step;
+- `prior_renoise` (default 0, range 0-1): noise mixed into each generated frame before it enters the history
+  (`r * noise + (1 - r) * frame`, like the training augmentation). The output frames stay clean. Small values
+  (0.05-0.3) make the model correct its own drift; larger values loosen the continuation.
+
+`prior_coherence` and `prior_renoise` apply to `prior`, `prior_full` and the listening methods.
 
 ### 4. Play it
 

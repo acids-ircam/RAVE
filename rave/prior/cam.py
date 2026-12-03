@@ -76,18 +76,27 @@ class CAMCore(nn.Module):
         return (velocity - (target - base)).square().mean()
 
     def sample_frame(self, context: torch.Tensor, steps: int, temperature: float,
-                     guide: Optional[torch.Tensor] = None, weight: float = 0.) -> torch.Tensor:
+                     guide: Optional[torch.Tensor] = None, weight: float = 0.,
+                     coherence: float = 1.) -> torch.Tensor:
         """next frame (B, C) from the context (B, D), by Euler integration of the flow.
+        coherence: classifier-free guidance of the context against the learned start token (the "no history"
+        context): v = v_sos + coherence * (v_context - v_sos). 1 is the plain conditional flow, 0 ignores the
+        history (each frame is drawn independently), > 1 insists on it.
         guide / weight: guidance by another context (see CAMStreamer.generate_listen), in the velocity space:
         v = v_context + weight * (v_guide - v_context)."""
         x = temperature * torch.randn(context.shape[0], self.latent_size, device=context.device,
                                       dtype=context.dtype)
+        sos = self.sos.sos.to(context).repeat(context.shape[0], 1)
         dt = 1. / steps
         for i in range(steps):
             time = torch.full((x.shape[0], ), i / steps, device=x.device, dtype=x.dtype)
-            velocity = self.head(x, context, time)
+            v_context = self.head(x, context, time)
+            velocity = v_context
+            if coherence != 1.:
+                v_sos = self.head(x, sos, time)
+                velocity = v_sos + coherence * (v_context - v_sos)
             if guide is not None:
-                velocity = velocity + weight * (self.head(x, guide, time) - velocity)
+                velocity = velocity + weight * (self.head(x, guide, time) - v_context)
             x = x + dt * velocity
         return x
 
@@ -339,21 +348,32 @@ class CAMStreamer(nn.Module):
             self.batch_size = b
 
     @torch.jit.export
-    def generate(self, temp: torch.Tensor, steps: int) -> torch.Tensor:
+    def generate(self, temp: torch.Tensor, steps: int, coherence: float = 1.,
+                 renoise: float = 0.) -> torch.Tensor:
         """temp: (B, 1, T) control signal of the temperature (mapped as in nn~: softplus / log 2, so that 0 is 1).
-        returns (B, latent_size, T)."""
+        coherence: how much the generation follows its own history (see CAMCore.sample_frame).
+        renoise: amount of noise (0..1, as in the noise augmentation of the training) mixed into each generated
+        frame before it enters the history. returns (B, latent_size, T)."""
         self._prepare(temp)
         temperature = float(nn.functional.softplus(temp.mean()) / math.log(2))
         frames = torch.jit.annotate(List[torch.Tensor], [])
         for _ in range(temp.shape[-1]):
-            frame = self.core.sample_frame(self.context, steps, temperature)
-            contexts, self.cache = self.core.net.step(frame.unsqueeze(-1), self.cache)
+            frame = self.core.sample_frame(self.context, steps, temperature, None, 0., coherence)
+            contexts, self.cache = self.core.net.step(self._renoise(frame, renoise).unsqueeze(-1), self.cache)
             self.context = contexts[..., 0]
             frames.append(frame.unsqueeze(-1))
         return torch.cat(frames, dim=-1)
 
+    def _renoise(self, frame: torch.Tensor, amount: float) -> torch.Tensor:
+        """convex noise of the history, as the training augmentation: amount * noise + (1 - amount) * frame."""
+        if amount <= 0.:
+            return frame
+        amount = min(amount, 1.)
+        return amount * torch.randn_like(frame) + (1. - amount) * frame
+
     @torch.jit.export
-    def generate_listen(self, z: torch.Tensor, steps: int, temperature: float, weight: float) -> torch.Tensor:
+    def generate_listen(self, z: torch.Tensor, steps: int, temperature: float, weight: float,
+                        coherence: float = 1., renoise: float = 0.) -> torch.Tensor:
         """the generation follows a stream of full latents z (B, latent_size, T): the context that the stream
         gives to the next frame guides the flow, in the velocity space (weight 0: free prior; 1: the guide;
         > 1: extrapolation, like classifier-free guidance). The output frame t is guided by z[..., :t]."""
@@ -362,8 +382,8 @@ class CAMStreamer(nn.Module):
         frames = torch.jit.annotate(List[torch.Tensor], [])
         for t in range(z.shape[-1]):
             guide = self.context_listen if t == 0 else listen_contexts[..., t - 1]
-            frame = self.core.sample_frame(self.context, steps, temperature, guide, weight)
-            contexts, self.cache = self.core.net.step(frame.unsqueeze(-1), self.cache)
+            frame = self.core.sample_frame(self.context, steps, temperature, guide, weight, coherence)
+            contexts, self.cache = self.core.net.step(self._renoise(frame, renoise).unsqueeze(-1), self.cache)
             self.context = contexts[..., 0]
             frames.append(frame.unsqueeze(-1))
         self.context_listen = listen_contexts[..., -1]
