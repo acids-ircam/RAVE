@@ -1145,6 +1145,8 @@ class VariationalEncoder(nn.Module):
             return nn.functional.softplus(scale) + self.minvar
         elif self.varmode == "sigmoid":
             return torch.clamp(nn.functional.sigmoid(scale - 2), self.minvar, None)
+        elif self.varmode == "exp":                 # legacy v1 (log scale)
+            return torch.exp(scale)
         else:
             raise ValueError('varmode %s not known'%self.varmode)
 
@@ -1384,3 +1386,196 @@ def angles_to_unit_norm_vector(angles: torch.Tensor) -> torch.Tensor:
 
 def wrap_around_value(x: torch.Tensor, value: float = 1) -> torch.Tensor:
     return (x + value) % (2 * value) - value
+
+
+# --------------------------------------------------------------------------- #
+#  Legacy RAVE v1 (prior era, "TraceModel" exports)
+#
+#  Rebuilt from scripted exports (e.g. organ_*_b2048_r48000_z16.ts), for which no
+#  training code is available: causal convolutions, grouped bottleneck residual
+#  stacks in the encoder and the decoder, channels capped at ``max_channels``, and a
+#  per-dimension affine "gimbal" on the latent space. Module names mirror the scripted
+#  ones, so that weights load by name (see rave.uncompiling.uncompile_legacy_v1).
+# --------------------------------------------------------------------------- #
+
+def _causal_conv(in_ch, out_ch, kernel_size, stride=1, dilation=1, groups=1, bias=True,
+                 left_pad=None):
+    """cc.Conv1d with causal (left) padding; ``left_pad`` overrides the default
+    (kernel_size - 1) * dilation (legacy strided convs: kernel_size - stride)."""
+    if left_pad is None:
+        left_pad = (kernel_size - 1) * dilation
+    return cc.Conv1d(in_ch, out_ch, kernel_size, stride=stride, dilation=dilation,
+                     groups=groups, bias=bias, padding=(left_pad, 0))
+
+
+class LegacyGimbal(nn.Module):
+    """Per-dimension affine map of the latent space: mean -> mean * a + b,
+    log_scale -> log_scale + log a (and its inverse, applied before decoding)."""
+
+    def __init__(self, latent_size: int):
+        super().__init__()
+        self.log_a = nn.Parameter(torch.zeros(latent_size, 1))
+        self.b = nn.Parameter(torch.zeros(latent_size, 1))
+
+    def forward(self, mean: torch.Tensor, log_scale: torch.Tensor):
+        return mean * torch.exp(self.log_a) + self.b, log_scale + self.log_a
+
+    def inv(self, z: torch.Tensor) -> torch.Tensor:
+        return (z - self.b) / torch.exp(self.log_a)
+
+
+class _LegacyResidual(nn.Module):
+
+    def __init__(self, module):
+        super().__init__()
+        self.aligned = cc.AlignBranches(module, nn.Identity(), delays=[0, 0])
+
+    def forward(self, x):
+        x_net, x_res = self.aligned(x)
+        return x_net + x_res
+
+
+class _ZeroPad(nn.Module):
+    """Left zero padding (non-cached counterpart of cc.CachedPadding)."""
+
+    def __init__(self, padding: int):
+        super().__init__()
+        self.padding = padding
+
+    def forward(self, x):
+        return nn.functional.pad(x, (self.padding, 0))
+
+
+def _left_padding(padding: int):
+    return cc.CachedPadding(padding) if cc.is_cached() else _ZeroPad(padding)
+
+
+@gin.configurable
+class LegacyResidualStack(nn.Module):
+    """Residual layers LeakyReLU -> grouped conv (dim -> 2 dim, ``group_size`` input
+    channels per group) -> LeakyReLU -> 1x1 conv (2 dim -> dim), one per dilation."""
+
+    def __init__(self, dim: int, dilations=(1,), kernel_size: int = 3, group_size: int = 64):
+        super().__init__()
+        groups = max(dim // group_size, 1)
+        layers = []
+        for d in dilations:
+            layers.append(_LegacyResidual(cc.CachedSequential(
+                nn.LeakyReLU(.2),
+                _causal_conv(dim, 2 * dim, kernel_size, dilation=d, groups=groups, bias=False),
+                nn.LeakyReLU(.2),
+                _causal_conv(2 * dim, dim, 1, bias=False),
+            )))
+        self.net = cc.CachedSequential(*layers)
+
+    def forward(self, x):
+        return self.net(x)
+
+
+def _legacy_dims(capacity, n, max_channels):
+    return [min(capacity * 2 ** i, max_channels) for i in range(n + 1)]
+
+
+@gin.configurable
+class LegacyEncoder(nn.Module):
+    """conv k7 -> [residual stack, strided conv (k = 2r + 1)] per ratio -> LeakyReLU ->
+    grouped conv k3 (mean | log scale) -> gimbal. Outputs (mean, log scale) stacked on
+    channels (use with VariationalEncoder(varmode="exp"))."""
+
+    def __init__(self, data_size: int, capacity: int, latent_size: int, ratios,
+                 max_channels: int = 768, dilations=(1,), n_channels: int = 1, **kwargs):
+        super().__init__()
+        dims = _legacy_dims(capacity, len(ratios), max_channels)
+        net = [_causal_conv(data_size * n_channels, capacity, 7)]
+        for i, r in enumerate(ratios):
+            net.append(LegacyResidualStack(dims[i], dilations))
+            net.append(_causal_conv(dims[i], dims[i + 1], 2 * r + 1, stride=r,
+                                    left_pad=2 * r + 1 - r))
+        net.append(nn.LeakyReLU(.2))
+        net.append(_causal_conv(dims[-1], 2 * latent_size, 3, groups=2))
+        self.net = cc.CachedSequential(*net)
+        self.gimbal = LegacyGimbal(latent_size)
+
+    def forward(self, x):
+        mean, log_scale = self.net(x).chunk(2, 1)
+        mean, log_scale = self.gimbal(mean, log_scale)
+        return torch.cat([mean, log_scale], 1)
+
+
+class _LegacyUpsample(nn.Module):
+
+    def __init__(self, in_dim, out_dim, ratio):
+        super().__init__()
+        self.net = cc.CachedSequential(
+            _left_padding(ratio // 2),
+            nn.ConvTranspose1d(in_dim, out_dim, 2 * ratio, stride=ratio, padding=ratio, bias=False),
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+
+class _LegacyNoiseGenerator(nn.Module):
+
+    def __init__(self, in_size, data_size, ratios, noise_bands):
+        super().__init__()
+        channels = [in_size] * len(ratios) + [data_size * noise_bands]
+        net = []
+        for i, r in enumerate(ratios):
+            net.append(_causal_conv(channels[i], channels[i + 1], r, stride=r, left_pad=0))
+            if i != len(ratios) - 1:
+                net.append(nn.LeakyReLU(.2))
+        self.net = cc.CachedSequential(*net)
+        self.data_size = data_size
+        self.register_buffer("target_size", torch.tensor(int(np.prod(ratios))).long())
+
+    def forward(self, x):
+        amp = mod_sigmoid(self.net(x) - 5)
+        amp = amp.permute(0, 2, 1)
+        amp = amp.reshape(amp.shape[0], amp.shape[1], self.data_size, -1)
+        ir = amp_to_impulse_response(amp, self.target_size)
+        noise = torch.rand_like(ir) * 2 - 1
+        noise = fft_convolve(noise, ir).permute(0, 2, 1, 3)
+        return noise.reshape(noise.shape[0], noise.shape[1], -1)
+
+
+@gin.configurable
+class LegacyGenerator(nn.Module):
+    """gimbal⁻¹ -> conv k3 -> LeakyReLU -> [upsample (transposed conv k = 2r), residual
+    stack] per ratio -> waveform (tanh) x loudness (mod sigmoid) + filtered noise."""
+
+    def __init__(self, latent_size: int, capacity: int, data_size: int, ratios,
+                 max_channels: int = 768, dilations=(1, 3), loud_stride: int = 1,
+                 noise_ratios=(4, 4, 4), noise_bands: int = 5, use_noise: bool = True,
+                 n_channels: int = 1, **kwargs):
+        super().__init__()
+        dims = _legacy_dims(capacity, len(ratios), max_channels)
+        n = len(ratios)
+        self.gimbal = LegacyGimbal(latent_size)
+        net = [_causal_conv(latent_size, dims[n], 3), nn.LeakyReLU(.2)]
+        for i, r in enumerate(ratios):
+            net.append(_LegacyUpsample(dims[n - i], dims[n - i - 1], r))
+            net.append(LegacyResidualStack(dims[n - i - 1], dilations))
+        self.net = cc.CachedSequential(*net)
+        branches = [_causal_conv(capacity, data_size * n_channels, 7),
+                    _causal_conv(capacity, 1, 2 * loud_stride + 1, stride=loud_stride,
+                                 left_pad=2 * loud_stride)]
+        if use_noise:
+            branches.append(_LegacyNoiseGenerator(capacity, data_size * n_channels, noise_ratios, noise_bands))
+        self.synth = cc.AlignBranches(*branches, delays=[0] * len(branches))
+        self.use_noise = use_noise
+        self.loud_stride = loud_stride
+
+    def forward(self, x, add_noise: bool = True):
+        x = self.net(self.gimbal.inv(x))
+        if self.use_noise:
+            waveform, loudness, noise = self.synth(x)
+        else:
+            waveform, loudness = self.synth(x)
+            noise = torch.zeros_like(waveform)
+        loudness = loudness.repeat_interleave(self.loud_stride)
+        loudness = loudness.reshape(x.shape[0], 1, -1)
+        waveform = torch.tanh(waveform) * mod_sigmoid(loudness)
+        if add_noise:
+            waveform = waveform + noise
+        return waveform

@@ -42,6 +42,7 @@ from .projections import LINEAR_PROJECTION_PREFIXES
 import datetime
 import gc
 import json
+import math
 import logging
 from pathlib import Path
 from torch.nn.utils.weight_norm import WeightNorm
@@ -675,6 +676,194 @@ def transfer_weights(ts: torch.jit.ScriptModule, model: RAVE, report: Optional[d
     return model
 
 
+
+# ---- legacy RAVE v1 (prior era, "TraceModel" exports) ------------------------ #
+
+def is_legacy_prior_v1(ts) -> bool:
+    """TraceModel exports of the RAVE v1 variant trained with a prior: a latent "gimbal",
+    grouped bottleneck residual stacks, v1 Generator (see blocks.LegacyEncoder)."""
+    return (_raw_class_name(ts) == "TraceModel" and _ts_attr(ts, "gimbal") is not None
+            and _module_class(ts.decoder) == "Generator")
+
+
+def _residual_dilations(mods, prefix):
+    n = len(list(mods[prefix + ".net"].children()))
+    return [int(mods[f"{prefix}.net.{i}.aligned.branches.0.1"].dilation[0]) for i in range(n)]
+
+
+def infer_legacy_v1(ts) -> dict:
+    """hyper-parameters of a legacy v1 TraceModel (see is_legacy_prior_v1)."""
+    mods = dict(ts.named_modules())
+    conv0 = mods["encoder.net.0"]
+    enc = [m for n, m in ts.encoder.net.named_children()]
+    strided = [m for m in enc if _module_class(m) == "Conv1d" and int(m.stride[0]) > 1]
+    dec_stacks = [n for n, m in mods.items() if n.startswith("decoder.net.") and n.count(".") == 2
+                  and _module_class(m) == "ResidualStack"]
+    noise = [m for n, m in mods.items() if n.startswith("decoder.synth.branches.2.net.")
+             and n.count(".") == 5 and _module_class(m) == "Conv1d"]
+    hp = {
+        "sr": int(_ts_attr(ts, "sampling_rate")),
+        "latent_size": int(_ts_attr(ts, "full_latent_size")),        # legacy: latent_size buffer
+        "data_size": int(conv0.weight.shape[1]),
+        "capacity": int(conv0.weight.shape[0]),
+        "ratios": [int(m.stride[0]) for m in strided],
+        "max_channels": max(int(m.weight.shape[0]) for m in strided),
+        "enc_dilations": _residual_dilations(mods, "encoder.net.1"),
+        "dec_dilations": _residual_dilations(mods, dec_stacks[0]),
+        "loud_stride": int(_ts_attr(ts.decoder, "loud_stride", 1)),
+        "use_noise": bool(_ts_attr(ts.decoder, "has_noise_branch", bool(noise))),
+        "noise_ratios": [int(m.stride[0]) for m in noise],
+        "noise_bands": int(noise[-1].weight.shape[0]) // int(conv0.weight.shape[1]) if noise else 5,
+        "cropped_latent_size": int(_ts_attr(ts, "latent_size", 0) or 0),  # legacy: cropped_latent_size
+    }
+    # assumptions of blocks.LegacyGenerator on the upsampling layers
+    for i, r in enumerate(hp["ratios"]):
+        up = mods.get(f"decoder.net.{2 + 2 * i}.net")
+        convt = mods.get(f"decoder.net.{2 + 2 * i}.net.1")
+        if up is None or convt is None or int(convt.padding[0]) != r or int(convt.kernel_size[0]) != 2 * r:
+            raise NotImplementedError(f"unexpected upsampling layer at decoder.net.{2 + 2 * i}")
+    return hp
+
+
+def _legacy_bindings(hp) -> list:
+    return [
+        f"SAMPLING_RATE = {hp['sr']}", f"N_BAND = {hp['data_size']}", f"LATENT_SIZE = {hp['latent_size']}",
+        f"CAPACITY = {hp['capacity']}", f"RATIOS = {hp['ratios']}",
+        "blocks.VariationalEncoder.encoder = @blocks.LegacyEncoder",
+        "blocks.VariationalEncoder.varmode = 'exp'",
+        "blocks.LegacyEncoder.data_size = %N_BAND",
+        "blocks.LegacyEncoder.capacity = %CAPACITY",
+        "blocks.LegacyEncoder.latent_size = %LATENT_SIZE",
+        "blocks.LegacyEncoder.ratios = %RATIOS",
+        f"blocks.LegacyEncoder.max_channels = {hp['max_channels']}",
+        f"blocks.LegacyEncoder.dilations = {hp['enc_dilations']}",
+        "rave.RAVE.decoder = @blocks.LegacyGenerator",
+        "blocks.LegacyGenerator.latent_size = %LATENT_SIZE",
+        "blocks.LegacyGenerator.capacity = %CAPACITY",
+        "blocks.LegacyGenerator.data_size = %N_BAND",
+        "blocks.LegacyGenerator.ratios = %RATIOS",
+        f"blocks.LegacyGenerator.max_channels = {hp['max_channels']}",
+        f"blocks.LegacyGenerator.dilations = {hp['dec_dilations']}",
+        f"blocks.LegacyGenerator.loud_stride = {hp['loud_stride']}",
+        f"blocks.LegacyGenerator.noise_ratios = {hp['noise_ratios']}",
+        f"blocks.LegacyGenerator.noise_bands = {hp['noise_bands']}",
+        f"blocks.LegacyGenerator.use_noise = {hp['use_noise']}",
+    ]
+
+
+def _legacy_key(k: str) -> list:
+    """model keys of a scripted state-dict key (none for caches / prior)."""
+    if _is_streaming_buffer(k) or k.endswith(".pad"):
+        return []
+    if k.startswith("gimbal."):
+        return ["encoder.encoder." + k, "decoder." + k]
+    if k.startswith("encoder."):
+        return ["encoder." + k]
+    if k.startswith(("decoder.", "pqmf.")):
+        return [k]
+    return []
+
+
+def transfer_legacy_v1(ts, model, report=None):
+    """loads the weights of a legacy v1 TraceModel into the RAVE built from
+    infer_legacy_v1 (by name); every encoder / decoder tensor must be found."""
+    target = model.state_dict()
+    new_sd, unused, mismatched = {}, [], []
+    for k, v in ts.state_dict().items():
+        keys = _legacy_key(k)
+        if not keys:
+            continue
+        for mk in keys:
+            if mk not in target:
+                if not mk.startswith("pqmf."):              # pqmf: only what the model has
+                    unused.append(k)
+            elif target[mk].shape != v.shape and not mk.startswith("pqmf."):
+                mismatched.append((k, tuple(v.shape), tuple(target[mk].shape)))
+            else:
+                new_sd[mk] = v.detach().clone()
+    model.load_state_dict(new_sd, strict=False)
+    missing = [k for k in target if k.startswith(_MODEL_PREFIXES) and k not in new_sd
+               and k.rsplit(".", 1)[-1] not in _STATE_BUFFERS]
+    with torch.no_grad():
+        for name in ("latent_pca", "latent_mean"):
+            buf = _ts_attr(ts, name)
+            if buf is not None:
+                getattr(model, name).copy_(buf.to(getattr(model, name)))
+    if report is not None:
+        report.update(missing_tensors=len(missing), unused_tensors=len(unused),
+                      mismatched_tensors=len(mismatched), zeroed_biases=0)
+    if missing or unused or mismatched:
+        raise RuntimeError(f"legacy v1 weight transfer incomplete: missing {missing[:5]}, "
+                           f"unused {unused[:5]}, mismatched {mismatched[:5]}")
+    return model
+
+
+def _reset_streaming(ts):
+    """zeroes the caches of a streaming scripted model (fresh state)."""
+    with torch.no_grad():
+        for n, b in ts.named_buffers():
+            if n.endswith(".pad") or n.endswith(".cache") or n == "last_z":
+                b.zero_()
+
+
+def functional_check_legacy_v1(ts, model, x=None, n_samples=2 ** 16):
+    """max abs differences (pqmf analysis, encoder mean, decoder without noise, pqmf
+    synthesis) between a legacy v1 TraceModel and its uncompiled model, on ``x``
+    (default: a chirp with harmonics and noise). Causal on both sides: no delay."""
+    model.eval()
+    if x is None:
+        t = torch.arange(n_samples) / model.sr
+        f = 80 * (40 ** (t / t[-1]))
+        phase = 2 * math.pi * torch.cumsum(f, 0) / model.sr
+        x = (.3 * torch.sin(phase) + .1 * torch.sin(3 * phase) + .02 * torch.randn(n_samples))[None, None]
+    out = {}
+    with torch.no_grad():
+        _reset_streaming(ts)
+        mb_ts = ts.pqmf(x)
+        from .model import _pqmf_encode
+        mb = _pqmf_encode(model.pqmf, x)
+        out["pqmf"] = (mb_ts - mb).abs().max().item()
+        _reset_streaming(ts)
+        mean_ts, scale_ts = ts.encoder(mb, False).chunk(2, 1)
+        mean_ts, _ = ts.gimbal(mean_ts, scale_ts)
+        mean = model.encoder(mb).chunk(2, 1)[0]
+        out["encoder"] = (mean_ts - mean).abs().max().item()
+        out["latent_std"] = mean.std().item()
+        _reset_streaming(ts)
+        y_ts = ts.decoder(ts.gimbal.inv(mean), False)
+        y = model.decoder(mean, add_noise=False)
+        out["decoder"] = (y_ts - y).abs().max().item()
+        out["decoder_peak"] = y_ts.abs().max().item()
+        _reset_streaming(ts)
+        a_ts = ts.pqmf.inverse(y)
+        from .model import _pqmf_decode
+        a = _pqmf_decode(model.pqmf, y, batch_size=y.shape[:-2], n_channels=model.n_channels)
+        n = min(a.shape[-1], a_ts.shape[-1])
+        out["pqmf_inverse"] = (a_ts[..., :n] - a[..., :n]).abs().max().item()
+    _reset_streaming(ts)
+    _log.info("[functional legacy v1] " + ", ".join(f"{k}={v:.3e}" for k, v in out.items()))
+    return out
+
+
+def uncompile_legacy_v1(ts, overrides=()):
+    """(model, config_str, info) for a legacy v1 TraceModel."""
+    hp = infer_legacy_v1(ts)
+    config_dir = Path(__file__).parent.resolve() / "configs"
+    text = "\n".join(["from __gin__ import dynamic_registration", "import rave",
+                      "from rave import blocks", f"include '{config_dir / 'v1.gin'}'",
+                      f"include '{config_dir / 'causal.gin'}'",          # causal pqmf, as exported
+                      *_legacy_bindings(hp), *overrides]) + "\n"
+    model, config_str = build_rave_from_config(config_str=text)
+    # with dynamic registration, causal.gin's cc.get_padding binding misses the pqmf;
+    # rebuilding from the operative config (as load_rave_checkpoint will) applies it
+    model, config_str = build_rave_from_config(config_str=config_str)
+    if model.pqmf.forward_conv._pad[1] != 0:
+        raise RuntimeError("legacy v1: the rebuilt pqmf is not causal")
+    header = (f"# config inferred from a legacy RAVE v1 TraceModel (prior era)\n"
+              f"# hyper-parameters: {hp}\n\n")
+    return model, header + config_str, {"candidate": ["v1", "causal", "legacy"], "bindings": _legacy_bindings(hp),
+                                       "hyperparameters": hp}
+
 # ---- shell mode ------------------------------------------------------------- #
 
 def build_rave_shell(ts: torch.jit.ScriptModule) -> RAVE:
@@ -801,7 +990,7 @@ def _resolve_config(ts, model_path, config, mode):
 
 
 def uncompile(model, out_dir=None, config=None, overrides=(), mode="auto",
-              check=False, ckpt_name="last.ckpt"):
+              check=False, ckpt_name="last.ckpt", allow_incomplete=False):
     """Converts a scripted RAVE back into a `rave.RAVE` object.
 
     Args:
@@ -815,6 +1004,9 @@ def uncompile(model, out_dir=None, config=None, overrides=(), mode="auto",
             architecture) or "shell" (wrap scripted modules).
         check: run weight round-trip and functional checks (stored in metadata).
         ckpt_name: checkpoint file name.
+        allow_incomplete: save even if encoder / decoder tensors of the rebuilt model
+            were not found in the scripted one (they would keep their random
+            initialisation): refused by default.
 
     Returns:
         (model, config_str, metadata). config_str is None in shell mode.
@@ -843,6 +1035,18 @@ def uncompile(model, out_dir=None, config=None, overrides=(), mode="auto",
     if mode == "shell":
         rave_model, config_str = build_rave_shell(ts), None
         metadata["config_source"] = "shell"
+    elif mode in ("auto", "infer") and config is None and is_legacy_prior_v1(ts):
+        _log.info("legacy RAVE v1 TraceModel (prior era): rebuilding with blocks.Legacy*")
+        rave_model, config_str, info = uncompile_legacy_v1(ts, overrides)
+        metadata.update(config_source="legacy_v1", config_files=info["candidate"],
+                        config_bindings=info["bindings"], legacy_hyperparameters=info["hyperparameters"])
+        transfer_report = {}
+        rave_model = transfer_legacy_v1(ts, rave_model, report=transfer_report)
+        metadata.update(transfer_report, architecture_distance=0, use_pca=True)
+        metadata["causal"] = True
+        if check:
+            metadata["checks"] = {"functional": functional_check_legacy_v1(ts, rave_model)}
+        check = False
     else:
         resolved = None if mode == "infer" else _resolve_config(ts, model_path, config, mode)
         if resolved is not None:
@@ -886,6 +1090,12 @@ def uncompile(model, out_dir=None, config=None, overrides=(), mode="auto",
                 architecture_signature(ts), architecture_signature(rave_model))[0]
 
     rave_model.eval()
+
+    if config_str is not None and metadata.get("missing_tensors") and not allow_incomplete:
+        raise RuntimeError(
+            f"{metadata['missing_tensors']} encoder/decoder tensors of the rebuilt model were not "
+            f"found in the scripted model (architecture distance {metadata.get('architecture_distance')}): "
+            "they would stay randomly initialised. Not saved; pass allow_incomplete=True to keep it anyway.")
 
     if check and config_str is not None:
         metadata["checks"] = {
