@@ -65,6 +65,7 @@ spectro_discriminator.SpectroDiscriminator:
     normalize_losses = True
     capacity = 16
     channels = [1, 2, 4, 4, 4, 8]
+    norm = 'group'    # GroupNorm(1, C); 'instance' for InstanceNorm2d. Required: no default.
 
 
 stft.StreamableSTFT:
