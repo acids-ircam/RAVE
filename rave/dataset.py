@@ -50,6 +50,26 @@ def parse_output_transform(gin_config):
     return get_output_transform() #type: ignore
 
 
+def _peak_reduction(batches: List[torch.Tensor]) -> float:
+    """maximum peak over sampled batches (builtin max fails on lists of multi-valued tensors)."""
+    return max(float(b.max()) for b in batches)
+
+
+def _db_range_reduction(batches: List[torch.Tensor], silence_db: float = -70.,
+                        low_q: float = 0.05, high_q: float = 0.95) -> Tuple[float, float]:
+    """dataset loudness range (dB) from per-chunk db_quantiles (..., n_quantiles) : silent chunks are dropped, the low
+    bound is the low_q quantile of chunk 10%-quantiles and the high bound the high_q quantile of chunk maxima (robust
+    to outliers)."""
+    q = torch.cat([b.reshape(-1, b.shape[-1]) for b in batches]).float()
+    q = q[q[:, -1] > silence_db]
+    if q.shape[0] == 0:
+        raise RuntimeError("dataset_compress : every sampled chunk is silent (below %s dB)" % silence_db)
+    lo_col = q[:, 1] if q.shape[1] > 1 else q[:, 0]
+    lo, hi = float(lo_col.quantile(low_q)), float(q[:, -1].quantile(high_q))
+    logging.info("dataset loudness range : (%.1f, %.1f) dB" % (lo, hi))
+    return (min(lo, hi), max(lo, hi))
+
+
 @gin.configurable
 def get_dataset(flags,
                 sr,
@@ -79,10 +99,10 @@ def get_dataset(flags,
     elif flags.normalize == "compress": 
         normalize_transform = ad.transforms.CompressRange((-40, -3))
     elif flags.normalize == "dataset": 
-        dataset_peak = dataset.sample_features(ad.features.Peak(sr=sr), reduction=max)
+        dataset_peak = dataset.sample_features(ad.features.Peak(sr=sr), reduction=_peak_reduction)
         normalize_transform = ad.transforms.NormRange(dataset_peak)
     elif flags.normalize == "dataset_compress":
-        dataset_range = dataset.sample_features(ad.features.LoudnessMeter("db_quantiles", sr=sr), reduction=max)
+        dataset_range = dataset.sample_features(ad.features.LoudnessMeter("db_quantiles", sr=sr), reduction=_db_range_reduction)
         normalize_transform = ad.transforms.CompressRange((-40, -3), dataset_range, mode="db")
 
     transform_list = []
