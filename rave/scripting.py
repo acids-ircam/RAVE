@@ -1016,7 +1016,7 @@ class DiscreteScriptedRAVE(ScriptedRAVE):
         return z
 
     def forward(self, x):
-        return self.decode(self.encode(x), from_forward=True)
+        return self.decode(self.encode(x, True), True, True)
 
 
 
@@ -1041,6 +1041,9 @@ class SphericalScriptedRAVE(ScriptedRAVE):
 
     def pre_process_latent(self, z):
         return blocks.angles_to_unit_norm_vector(z)
+
+    def forward(self, x):
+        return self.decode(self.encode(x, True), True, True)
 
 
 class TraceModel(nn.Module):

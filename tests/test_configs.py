@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 
 import rave
-from rave.scripts import export
+from rave import scripting
 
 gin.enter_interactive_mode()
 
@@ -53,7 +53,7 @@ def test_config(config, sr, stereo):
         "CAPACITY=2",
     ])
 
-    n_channels = n_channels = 1 if "mono" else 2
+    n_channels = 2 if stereo else 1
     model = rave.RAVE(n_channels = n_channels)
 
     if stereo:
@@ -62,20 +62,20 @@ def test_config(config, sr, stereo):
                 pytest.skip()
 
     x = torch.randn(1, n_channels, 2**15)
-    z = model.encode(x)
+    z = model.encoder.reparametrize(model.encode(x))[0]
     y = model.decode(z)
     score = model.discriminator(y)
 
     assert x.shape == y.shape
 
     if isinstance(model.encoder, rave.blocks.VariationalEncoder):
-        script_class = export.VariationalScriptedRAVE
+        script_class = scripting.VariationalScriptedRAVE
     elif isinstance(model.encoder, rave.blocks.DiscreteEncoder):
-        script_class = export.DiscreteScriptedRAVE
+        script_class = scripting.DiscreteScriptedRAVE
     elif isinstance(model.encoder, rave.blocks.WasserteinEncoder):
-        script_class = export.WasserteinScriptedRAVE
+        script_class = scripting.WasserteinScriptedRAVE
     elif isinstance(model.encoder, rave.blocks.SphericalEncoder):
-        script_class = export.SphericalScriptedRAVE
+        script_class = scripting.SphericalScriptedRAVE
     else:
         raise ValueError(f"Encoder type {type(model.encoder)} "
                          "not supported for export.")
@@ -90,12 +90,10 @@ def test_config(config, sr, stereo):
 
     scripted_rave = script_class(
         pretrained=model,
-        stereo=stereo,
     )
 
     scripted_rave_resampled = script_class(
         pretrained=model,
-        stereo=stereo,
         target_sr=44100,
     )
 
