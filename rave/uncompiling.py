@@ -559,6 +559,27 @@ def infer_config(ts, overrides=(), max_candidates=12):
 
 # ---- weight transfer -------------------------------------------------------- #
 
+# runtime buffers of CausalSTFT (streaming state / derived from the window), not in StreamableSTFT
+_CAUSAL_STFT_BUFFERS = ("audio_buffer", "ola_buffer", "envelope_buffer", "ola_envelope")
+
+
+def _map_causal_stft(ts_sd: dict, target_sd: dict) -> dict:
+    """streaming exports replace StreamableSTFT by CausalSTFT (see _prepare_streaming_stft):
+    maps its analysis window onto the StreamableSTFT windows of the rebuilt model, and drops
+    its runtime buffers."""
+    window = ts_sd.get("spectrogram.window")
+    targets = [k for k in ("spectrogram.transform.window", "spectrogram.inverse_transform.window")
+               if k in target_sd]
+    if window is None or not targets or "spectrogram.window" in target_sd:
+        return ts_sd
+    ts_sd = {k: v for k, v in ts_sd.items()
+             if k != "spectrogram.window" and k not in {f"spectrogram.{b}" for b in _CAUSAL_STFT_BUFFERS}}
+    for k in targets:
+        ts_sd[k] = window.clone()
+    _log.info("scripted CausalSTFT mapped onto the StreamableSTFT of the rebuilt model")
+    return ts_sd
+
+
 def transfer_weights(ts: torch.jit.ScriptModule, model: RAVE, report: Optional[dict] = None) -> RAVE:
     """copies weights / buffers of a scripted model into a (weight-normed) RAVE.
     If given, `report` is filled with the number of missing / unused / mismatched tensors."""
@@ -577,6 +598,7 @@ def transfer_weights(ts: torch.jit.ScriptModule, model: RAVE, report: Optional[d
                 attr = f"{sub}.{attr}"
             renamed[f"{mapping[mod]}.{attr}" if mod in mapping else k] = v
         ts_sd = renamed
+    ts_sd = _map_causal_stft(ts_sd, target_sd)
     loaded, mismatched, pqmf_resized = set(), [], []
 
     # 1. weight-normed modules: recompute g / v from merged weight
