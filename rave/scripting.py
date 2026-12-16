@@ -274,7 +274,6 @@ class ScriptedRAVE(nn_tilde.Module):
                 break
         if self.is_using_adain and (self.n_channels != self.target_channels):
             raise ValueError("AdaIN requires the original number of channels")
-        self.register_attribute('projection', 'default')
         self.register_attribute("learn_target", False)
         self.register_attribute("reset_target", False)
         self.register_attribute("learn_source", False)
