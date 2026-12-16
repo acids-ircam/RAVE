@@ -114,7 +114,7 @@ def test_export_all_projections(exported_models, streaming):
     z = torch.randn(1, ts.full_latent_size, 32)
     for i, name in enumerate(names):
         assert ts.set_projection(name) == 0
-        assert ts.get_projection() == name
+        assert ts.get_projection()[0] == name
         projected = ts.projections.forward(z, i, latent_size=LATENT_SIZE)
         assert projected.shape == (1, LATENT_SIZE, 32), (name, projected.shape)
         assert ts.projections.inverse(projected, i).shape == z.shape, name

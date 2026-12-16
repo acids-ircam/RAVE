@@ -246,7 +246,7 @@ def test_export_with_cam_prior(tmp_path, configs):
         assert model.decode_full(model.prior_full(control)).shape[-1] == 5 * ratio
         z = model.encode_full(torch.randn(1, 1, 5 * ratio) * .1)
         model.set_prior_listen_weight(1.)
-        assert model.set_prior_coherence(1.5) == 0 and model.get_prior_coherence() == 1.5
+        assert model.set_prior_coherence(1.5) == 0 and model.get_prior_coherence()[0] == 1.5
         assert model.set_prior_renoise(0.2) == 0 and model.set_prior_renoise(1.5) == -1
         assert model.prior_full(torch.zeros(1, 1, 5)).shape[-1] == 5
         model.set_prior_coherence(1.)
@@ -257,7 +257,7 @@ def test_export_with_cam_prior(tmp_path, configs):
         assert model.prior_listen_params.tolist() == [model.latent_size, ratio, model.latent_size, ratio]
         assert model.prior_listen_full_params.tolist() == [full_size, ratio, full_size, ratio]
         assert model.prior_listen_audio_params.tolist() == [1, 1, model.latent_size, ratio]
-        assert model.set_prior_steps(3) == 0 and model.get_prior_steps() == 3
+        assert model.set_prior_steps(3) == 0 and model.get_prior_steps()[0] == 3
 
         # Projected guidance is the full-space path with missing coordinates set
         # to zero, followed by the selected output projection.

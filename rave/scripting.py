@@ -519,8 +519,8 @@ class ScriptedRAVE(nn_tilde.Module):
         return -1
         
     @torch.jit.export
-    def get_projection_names(self) -> str:
-        return self.projection_names[0]
+    def get_projection_names(self) -> Tuple[str]:
+        return (self.projection_names[0], )
 
     @torch.jit.export
     def set_projection_names(self, projection_names: str) -> int:
@@ -528,10 +528,10 @@ class ScriptedRAVE(nn_tilde.Module):
         return -1
 
     @torch.jit.export
-    def get_projection(self) -> str:
+    def get_projection(self) -> Tuple[str]:
         for i, n in enumerate(self.projections_names):
             if i == self.projection_idx.item():
-                return n
+                return (n, )
         raise TypeError("projection not found")
         
 
@@ -614,8 +614,8 @@ class ScriptedRAVE(nn_tilde.Module):
 
 
     @torch.jit.export
-    def get_learn_target(self) -> bool:
-        return self.learn_target[0]
+    def get_learn_target(self) -> Tuple[bool]:
+        return (self.learn_target[0], )
 
     @torch.jit.export
     def set_learn_target(self, learn_target: bool) -> int:
@@ -623,8 +623,8 @@ class ScriptedRAVE(nn_tilde.Module):
         return 0
 
     @torch.jit.export
-    def get_learn_source(self) -> bool:
-        return self.learn_source[0]
+    def get_learn_source(self) -> Tuple[bool]:
+        return (self.learn_source[0], )
 
     @torch.jit.export
     def set_learn_source(self, learn_source: bool) -> int:
@@ -632,8 +632,8 @@ class ScriptedRAVE(nn_tilde.Module):
         return 0
 
     @torch.jit.export
-    def get_reset_target(self) -> bool:
-        return self.reset_target[0]
+    def get_reset_target(self) -> Tuple[bool]:
+        return (self.reset_target[0], )
 
     @torch.jit.export
     def set_reset_target(self, reset_target: bool) -> int:
@@ -641,8 +641,8 @@ class ScriptedRAVE(nn_tilde.Module):
         return 0
 
     @torch.jit.export
-    def get_reset_source(self) -> bool:
-        return self.reset_source[0]
+    def get_reset_source(self) -> Tuple[bool]:
+        return (self.reset_source[0], )
 
     @torch.jit.export
     def set_reset_source(self, reset_source: bool) -> int:
@@ -669,8 +669,8 @@ class ScriptedRAVE(nn_tilde.Module):
         return -1
 
     @torch.jit.export
-    def get_streaming_delay(self) -> int:
-        return self.streaming_delay[0]
+    def get_streaming_delay(self) -> Tuple[int]:
+        return (self.streaming_delay[0], )
 
     @torch.jit.export
     def set_streaming_delay(self, delay: int) -> int:
@@ -720,8 +720,8 @@ class ScriptedRAVE(nn_tilde.Module):
             return torch.tensor(0)
 
     @torch.jit.export
-    def get_prior_steps(self) -> int:
-        return self.prior_steps[0]
+    def get_prior_steps(self) -> Tuple[int]:
+        return (self.prior_steps[0], )
 
     @torch.jit.export
     def set_prior_steps(self, steps: int) -> int:
@@ -731,8 +731,8 @@ class ScriptedRAVE(nn_tilde.Module):
         return 0
 
     @torch.jit.export
-    def get_prior_listen_weight(self) -> float:
-        return self.prior_listen_weight[0]
+    def get_prior_listen_weight(self) -> Tuple[float]:
+        return (self.prior_listen_weight[0], )
 
     @torch.jit.export
     def set_prior_listen_weight(self, weight: float) -> int:
@@ -740,8 +740,8 @@ class ScriptedRAVE(nn_tilde.Module):
         return 0
 
     @torch.jit.export
-    def get_prior_coherence(self) -> float:
-        return self.prior_coherence[0]
+    def get_prior_coherence(self) -> Tuple[float]:
+        return (self.prior_coherence[0], )
 
     @torch.jit.export
     def set_prior_coherence(self, coherence: float) -> int:
@@ -752,8 +752,8 @@ class ScriptedRAVE(nn_tilde.Module):
         return 0
 
     @torch.jit.export
-    def get_prior_renoise(self) -> float:
-        return self.prior_renoise[0]
+    def get_prior_renoise(self) -> Tuple[float]:
+        return (self.prior_renoise[0], )
 
     @torch.jit.export
     def set_prior_renoise(self, renoise: float) -> int:
@@ -2349,7 +2349,7 @@ def describe_projections(model_path, ckpt_name: str = "last.ckpt") -> dict:
         projections.append(info)
     current = None
     try:
-        current = ts.get_projection()
+        current = ts.get_projection()[0]
     except Exception:
         pass
     return {"latent_size": _ts_attr(ts, "latent_size"), "full_latent_size": _ts_attr(ts, "full_latent_size"),
