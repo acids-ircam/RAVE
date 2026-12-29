@@ -5,6 +5,7 @@ import re
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import ANY, Mock
 
 import pytest
 import torch
@@ -205,7 +206,16 @@ def test_full_resume_preserves_discriminator_cadence():
     assert step(resumed) == {'decoder'}
 
 
-def test_validation_updates_pca_from_small_dataset():
+@pytest.mark.parametrize("interval,eval_number,log_audio", [
+    (1, 1, True),
+    (3, 3, True),
+    (10, 0, True),
+    (10, 1, False),
+    (10, 10, True),
+    (0, 0, False),
+    (-1, 1, False),
+])
+def test_validation_updates_pca_and_schedules_audio(interval, eval_number, log_audio):
     import numpy as np
     from einops import rearrange
     from sklearn.decomposition import PCA
@@ -224,8 +234,9 @@ def test_validation_updates_pca_from_small_dataset():
         encoder=Encoder(3, 3), warmed_up=True, no_freeze_when_warmed_up=True,
         update_pca=True, latent_val_buffer=[], audio_val_buffer=[],
         latent_mean=torch.zeros(3), latent_pca=torch.eye(3), fidelity=torch.zeros(3),
-        integrator=None, eval_number=0, sr=44100, _invert=lambda audio: audio,
-        logger=SimpleNamespace(experiment=SimpleNamespace(add_audio=lambda *args: None, add_histogram=lambda *args: None)),
+        audio_monitor_epochs=interval, eval_number=eval_number, sr=44100,
+        integrator=None, _invert=Mock(side_effect=lambda audio: audio),
+        logger=SimpleNamespace(experiment=Mock()),
         projections={}, _log_latent_statistics=lambda *args: None, _log_fidelity=lambda *args: None,
         log=lambda *args: None)
     z = torch.tensor([[[1., 2., 3., 4.], [2., 1., 4., 2.], [0., 3., 2., 1.]]])
@@ -234,8 +245,18 @@ def test_validation_updates_pca_from_small_dataset():
         setattr(instance, name, MethodType(scope[name], instance))
     instance.encoder.std_from_scale = torch.nn.functional.softplus
     posterior = torch.cat([z, torch.zeros_like(z)], dim=1)
-    scope['on_validation_batch_end'](instance, (torch.zeros(1, 8), posterior))
+    scope['on_validation_batch_end'](instance, (torch.zeros(1, 1, 8), posterior))
+    assert bool(instance.audio_val_buffer) == log_audio
     scope['on_validation_epoch_end'](instance)
+    add_audio = instance.logger.experiment.add_audio
+    if log_audio:
+        instance._invert.assert_called_once()
+        add_audio.assert_called_once_with("audio_val", ANY, eval_number, instance.sr)
+    else:
+        instance._invert.assert_not_called()
+        add_audio.assert_not_called()
+    assert instance.eval_number == eval_number + 1
+    assert not instance.audio_val_buffer
     assert torch.allclose(instance.latent_mean, z.mean(dim=(0, 2)))
     assert instance.fidelity[-1] == pytest.approx(1.)
     assert not torch.equal(instance.latent_pca, torch.eye(3))
