@@ -95,7 +95,7 @@ Specificities of `train_prior`:
   `n_frames` (64) latent frames, as set in the config. It is independent of the length used to train the
   RAVE model.
 - Hyper-parameters (`CAMPrior`, `CAMTransformer`, `FlowHead`) are in
-  [`rave/configs/prior/cam.gin`](../../rave/configs/prior/cam.gin). Override them with
+  [`rave/configs/prior/cam.gin`](https://github.com/acids-ircam/RAVE/blob/master/rave/configs/prior/cam.gin). Override them with
   `--override "CAMTransformer.n_layers=8"`.
 
 ### 2. Monitor
