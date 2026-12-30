@@ -973,20 +973,21 @@ class RAVE(pl.LightningModule):
 
         if not len(out): return
 
-        audio, z = out
-        # float(): under bf16-mixed outputs are bfloat16, which numpy (PCA, audio logging) cannot read
-        audio = list(map(lambda x: x.detach().cpu().float(), audio))
-
         if self.trainer.state.stage == RunningStage.SANITY_CHECKING:
             return
 
+        audio, z = out
+        # float(): under bf16-mixed outputs are bfloat16, which numpy (PCA, audio logging) cannot read
         remaining = MAX_LATENT_FOR_VALIDATION - len(self.latent_val_buffer)
         if z is not None and remaining > 0:
             self.latent_val_buffer.extend(z[:remaining].detach().cpu().float())
-        
-        remaining_audio = MAX_AUDIO_FOR_LOGGING - len(self.audio_val_buffer)
-        if remaining_audio > 0:
-            self.audio_val_buffer.extend(audio[:remaining_audio])
+
+        # Non-positive intervals disable validation audio logging.
+        interval = self.audio_monitor_epochs
+        if interval > 0 and self.eval_number % interval == 0:
+            remaining_audio = MAX_AUDIO_FOR_LOGGING - len(self.audio_val_buffer)
+            if remaining_audio > 0:
+                self.audio_val_buffer.extend(audio[:remaining_audio].detach().cpu().float())
 
     def _compute_pca(self, z):
         z = rearrange(z, "b c t -> (b t) c")
@@ -1047,7 +1048,6 @@ class RAVE(pl.LightningModule):
         if self.trainer.state.stage == RunningStage.SANITY_CHECKING:
             return
 
-        audio = torch.cat(self.audio_val_buffer, 0)
         if isinstance(self.encoder, blocks.VariationalEncoder):
             if len(self.latent_val_buffer) > 0:
                 z_val = torch.stack(self.latent_val_buffer, 0)
@@ -1073,10 +1073,12 @@ class RAVE(pl.LightningModule):
                 #z = torch.cat(z, 0)
                 
 
-        y = self._invert(audio).reshape(-1).numpy()
-        if self.integrator is not None:
-            y = self.integrator(y)
-        self.logger.experiment.add_audio("audio_val", y, self.eval_number, self.sr)
+        if self.audio_val_buffer:
+            audio = torch.cat(self.audio_val_buffer, 0)
+            y = self._invert(audio).reshape(-1).numpy()
+            if self.integrator is not None:
+                y = self.integrator(y)
+            self.logger.experiment.add_audio("audio_val", y, self.eval_number, self.sr)
         self.eval_number += 1
         self.audio_val_buffer = []
         self.latent_val_buffer = []
